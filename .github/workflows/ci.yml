@@ -23,8 +23,8 @@ env:
 #    test a different compiler than developers run -- the exact failure the dated
 #    pin exists to prevent. `rustup show` installs the toolchain the file names.
 #
-# 2. The sub-crates (link/, mirror/, kb/, bindings/) path-depend on link-r and
-#    objstore-r beside this checkout. actions/checkout cannot write outside
+# 2. The Python binding (bindings/) path-depends on link-r, and through it
+#    on objstore-r, beside this checkout (the crate itself depends on neither). actions/checkout cannot write outside
 #    $GITHUB_WORKSPACE, so scripts/fetch-siblings.sh clones them there at the
 #    refs .github/siblings pins.
 
@@ -100,8 +100,8 @@ jobs:
         run: scripts/fetch-siblings.sh
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
-      # `default = []` is the product promise: the pure embedded store pulls in
-      # no optional dependency. Each feature must also stand alone, or "install
+      # Dependants take the core alone (`default-features = false`) or with
+      # `mmap`; the default is the store. Each feature must stand alone, or "install
       # by requirement" is only true for the combinations someone happened to try.
       - name: Each feature combination
         run: |
@@ -115,6 +115,26 @@ jobs:
             fi
             echo "::endgroup::"
           done
+
+  # The crate declares `rust-version`; everything else here runs on the pinned
+  # nightly, so this is the one job that proves the declaration. `+1.89.0`
+  # overrides rust-toolchain.toml for these commands only.
+  msrv:
+    name: MSRV (1.89)
+    needs: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - name: Build each feature set on the declared minimum
+        run: |
+          set -euo pipefail
+          cargo +1.89.0 check --locked --no-default-features --lib
+          cargo +1.89.0 check --locked --no-default-features --features mmap --lib
+          cargo +1.89.0 check --locked --all-features --lib
 
   docs:
     name: Docs
@@ -177,6 +197,26 @@ jobs:
           pip install maturin pytest
           maturin develop --release
           pytest tests/ -v
+      # The extension just tested is built with the release profile the
+      # wheels ship with, so its size is the shipped size. Reports it so a
+      # dependency can never silently grow the binary unnoticed;
+      # informational, it does not gate.
+      - name: Report the extension's size
+        continue-on-error: true
+        working-directory: bindings/python
+        shell: bash
+        run: |
+          . .venv/bin/activate 2>/dev/null || . .venv/Scripts/activate
+          python - >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import os, graph_r
+          pkg = os.path.dirname(graph_r.__file__)  # __init__.py beside the module
+          print(f"### Extension size ({os.environ['RUNNER_OS']})\n")
+          print("| File | Bytes | MiB |\n|---|---:|---:|")
+          for f in sorted(os.listdir(pkg)):
+              if f.endswith((".so", ".pyd")):
+                  n = os.path.getsize(os.path.join(pkg, f))
+                  print(f"| {f} | {n} | {n / 1048576:.2f} |")
+          EOF
 
   xver:
     name: Cross-version (0.5.1 refuses 0.6 stores)

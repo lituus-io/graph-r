@@ -54,10 +54,14 @@ create_exception!(graph_r, FormatVersionError, GraphRError);
 // Another writer held the commit lock past the wait: retry later. A subclass
 // of `GraphRError`, so existing handlers keep catching it.
 create_exception!(graph_r, LockedError, GraphRError);
+// The store could not do it right now and nothing was changed: retry. A
+// subclass of `GraphRError`, so existing handlers keep catching it.
+create_exception!(graph_r, BusyError, GraphRError);
 
 fn map_err(e: graphr::Error) -> PyErr {
     match e {
         graphr::Error::Locked => LockedError::new_err(e.to_string()),
+        graphr::Error::Busy { .. } => BusyError::new_err(e.to_string()),
         e => GraphRError::new_err(e.to_string()),
     }
 }
@@ -281,7 +285,7 @@ fn parse_scope(scope: Option<&str>) -> PyResult<link_r::source::CrawlScope> {
         Some("host") | Some("same_host") => Ok(link_r::source::CrawlScope::SameHost),
         Some("subdomains") => Ok(link_r::source::CrawlScope::SameHostAndSubdomains),
         Some(other) => Err(PyValueError::new_err(format!(
-            "scope must be one of 'path', 'host', 'subdomains'; got {other:?}"
+            "scope must be one of 'path', 'host' (or 'same_host'), 'subdomains'; got {other:?}"
         ))),
     }
 }
@@ -466,9 +470,14 @@ impl Gate {
         while busy(&st) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(LockedError::new_err(
-                    "a transaction on this store is still open (waited past lock_wait)",
-                ));
+                // Say which it was: a block still open, or a plain write
+                // (a long `sync`, a compaction) still in flight.
+                return Err(LockedError::new_err(if st.txn.is_some() {
+                    "a transaction on this store is still open (waited past the wait)"
+                } else {
+                    "a write on this store (a sync or a compaction, perhaps) is still in \
+                     flight (waited past the wait)"
+                }));
             }
             st = self.changed.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
         }
@@ -789,8 +798,8 @@ impl PyStore {
     /// another process. Mutating methods raise `GraphRError`.
     #[staticmethod]
     fn open_read_only(py: Python<'_>, path: String) -> PyResult<Self> {
-        let inner = Store::open_read_only(&path).map_err(|e| map_open_err(py, e))?;
-        wrap(inner, Config::default().lock_wait)
+        let inner = py.detach(|| Store::open_read_only(&path));
+        wrap(inner.map_err(|e| map_open_err(py, e))?, Config::default().lock_wait)
     }
 
     /// Acquire `source` and absorb the result — the whole loop in one call.
@@ -1401,6 +1410,23 @@ struct PyTransaction {
     phase: Phase,
 }
 
+/// A block that never reached `__exit__` (entered by hand and dropped, or
+/// its exit refused) must still let the store's other writes through: the
+/// commit lock is released with `lock`, and the handle's gate here.
+impl Drop for PyTransaction {
+    fn drop(&mut self) {
+        if self.phase != Phase::Open {
+            return;
+        }
+        self.lock = None;
+        Python::attach(|py| {
+            if let Ok(store) = self.store.bind(py).try_borrow() {
+                store.gate.end();
+            }
+        });
+    }
+}
+
 impl PyTransaction {
     fn open(&self) -> PyResult<()> {
         match self.phase {
@@ -1667,6 +1693,7 @@ fn graph_r(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("GraphRError", m.py().get_type::<GraphRError>())?;
     m.add("FormatVersionError", m.py().get_type::<FormatVersionError>())?;
     m.add("LockedError", m.py().get_type::<LockedError>())?;
+    m.add("BusyError", m.py().get_type::<BusyError>())?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

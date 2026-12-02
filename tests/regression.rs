@@ -735,3 +735,191 @@ fn a_corrupt_record_is_refused_untouched_never_cut() {
         |e| matches!(e, Error::Corrupt { message } if message.contains("record at byte 64")),
     );
 }
+
+// ---- 0.6.2 -----------------------------------------------------------------
+
+/// Found by review of 0.6.1.
+///
+/// A record failing its checksum was taken for a torn tail wherever it lay,
+/// so one flipped bit in the middle of the log made the next writable open
+/// cut the log there and return `Ok`: every later commit, each acknowledged
+/// as durable, was dropped without a word (and a read-only open quietly
+/// served the prefix). A tear is only ever the end of the log; damage with a
+/// whole record after it is corruption, reported and never cut.
+#[test]
+fn damage_before_a_committed_record_is_refused_untouched_never_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join(graph_r::store::WAL_FILE);
+    let mut ends = Vec::new();
+    {
+        let store = Store::create(dir.path(), Config::default()).unwrap();
+        for i in 0..5 {
+            put(&store, &format!("https://x.dev/{i}"));
+            ends.push(std::fs::metadata(&wal).unwrap().len() as usize);
+        }
+    }
+    let clean = std::fs::read(&wal).unwrap();
+    // One bit, in each of the first four records in turn: a later record
+    // still stands, so each is damage.
+    for r in 0..4 {
+        let start = if r == 0 { graph_r::format::wal::HEADER_LEN } else { ends[r - 1] };
+        for at in [start, start + 9, start + 40, ends[r] - 1] {
+            let mut bad = clean.clone();
+            bad[at] ^= 0x01;
+            std::fs::write(&wal, &bad).unwrap();
+            refused_untouched(
+                dir.path(),
+                |e| matches!(e, Error::Corrupt { message } if message.contains("a committed record follows")),
+            );
+        }
+    }
+    // The same bit in the last record is a torn tail, as before: that
+    // transaction is absent whole and the four before it are served.
+    let mut torn = clean.clone();
+    torn[ends[3] + 40] ^= 0x01;
+    std::fs::write(&wal, &torn).unwrap();
+    assert_eq!(Store::open_read_only(dir.path()).unwrap().len(), 4);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.len(), 4);
+    assert_eq!(std::fs::metadata(&wal).unwrap().len() as usize, ends[3], "the tear is cut");
+    put(&store, "https://x.dev/after");
+    assert_eq!(Store::open(dir.path()).unwrap().len(), 5);
+}
+
+/// Found by review of 0.6.1.
+///
+/// A transaction closure runs under the handle's writer mutex. A panic in it
+/// poisoned the mutex, and every later `writer()`, `transact()` or
+/// `compact()` on that handle failed with `Corrupt("writer mutex poisoned")`
+/// although nothing on disk was damaged. The handle now carries on, and the
+/// panicked transaction leaves none of its ops staged.
+#[test]
+fn a_panic_in_a_transaction_does_not_disable_the_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path(), Config::default()).unwrap();
+    put(&store, "https://x.dev/a");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = store.transact(|t| -> graph_r::Result<()> {
+            t.upsert_node(&doc("https://x.dev/half", 1, false))?;
+            panic!("the caller's closure panics");
+        });
+    }));
+    assert!(caught.is_err());
+    put(&store, "https://x.dev/b");
+    store.transact(|t| t.upsert_node(&doc("https://x.dev/c", 1, false))).unwrap();
+    store.compact().unwrap();
+    let snap = store.snapshot();
+    assert_eq!(snap.len(), 3);
+    assert!(snap.node(UrlKey::of("https://x.dev/half")).is_none(), "the panicked ops are gone");
+    drop(snap);
+    assert_eq!(Store::open(dir.path()).unwrap().len(), 3);
+}
+
+/// 0.6.2 finds a key's staged upsert by lookup instead of walking the batch
+/// (a touch or pin per document made a large batch quadratic). The lookup
+/// must forget what an aborted transaction staged, and follow the newest
+/// upsert of a key.
+#[test]
+fn a_pin_or_touch_never_sees_an_aborted_transactions_upsert() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path(), Config::default()).unwrap();
+    let (kept, gone) = ("https://x.dev/kept", "https://x.dev/gone");
+    put(&store, kept);
+    let aborted = store.transact(|t| -> graph_r::Result<()> {
+        t.upsert_node(&doc(gone, 1, false))?;
+        assert!(t.set_pinned(UrlKey::of(gone), true)?, "staged in this block");
+        Err(Error::ReadOnly)
+    });
+    assert!(aborted.is_err());
+    let mut w = store.writer().unwrap();
+    assert!(!w.set_pinned(UrlKey::of(gone), true).unwrap(), "the abort dropped its upsert");
+    // Two upserts of one key in a batch: the touch carries the second's hash.
+    w.upsert_node(&doc(kept, 7, false)).unwrap();
+    w.upsert_node(&doc(kept, 8, false)).unwrap();
+    let t =
+        Touch { checked_at_ms: 2_000, outcome: Outcome::Unchanged, content_hash: None, etag: None };
+    assert!(w.touch(UrlKey::of(kept), t).unwrap());
+    w.commit().unwrap();
+    drop(w);
+    assert_eq!(store.snapshot().node(UrlKey::of(kept)).unwrap().content_hash, 8);
+    assert!(store.snapshot().node(UrlKey::of(gone)).is_none());
+}
+
+/// Found by review of 0.6.1.
+///
+/// Posting ids are decoded lazily and were bounded only by the length of a
+/// per-thread scoring buffer, which a larger store queried earlier on the
+/// same thread leaves longer than this base's node table. A base whose
+/// checksums hold but whose postings name a node past the table (only a
+/// crafted file: an image fetched from a bucket, say) then indexed out of
+/// bounds and panicked, which in the wheel ends the interpreter.
+#[test]
+fn a_posting_past_the_node_table_is_ignored_not_indexed() {
+    use graph_r::format::base::{BaseDir, BaseWriter, LexRec, SectionKind, LEX_LEN};
+    let big = tempfile::tempdir().unwrap();
+    let big_store = Store::create(big.path(), Config::default()).unwrap();
+    for i in 0..300 {
+        put(&big_store, &format!("https://big.dev/zebra/{i}"));
+    }
+    big_store.compact().unwrap();
+    assert!(!big_store.snapshot().query("zebra", &QueryOpts::default()).is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path(), Config::default()).unwrap();
+    put(&store, "https://x.dev/zebra");
+    store.compact().unwrap();
+    let bytes = std::fs::read(dir.path().join(graph_r::store::BASE_FILE)).unwrap();
+    let parsed = BaseDir::parse(&bytes).unwrap();
+    // Point "zebra"'s first posting at node 127 of a one-node base, then
+    // write the file out again with every checksum recomputed.
+    let lex = parsed.section(&bytes, SectionKind::Lexicon);
+    let hash = graph_r::hash::xxh3_64(b"zebra");
+    let rec = lex
+        .chunks_exact(LEX_LEN)
+        .map(LexRec)
+        .find(|r| r.token_hash() == hash)
+        .expect("zebra is in the lexicon");
+    let mut postings = parsed.section(&bytes, SectionKind::Postings).to_vec();
+    postings[rec.postings_off() as usize] = 127;
+    let mut w = BaseWriter::new(parsed.header);
+    for kind in [
+        SectionKind::Nodes,
+        SectionKind::Segs,
+        SectionKind::EdgeIndex,
+        SectionKind::Edges,
+        SectionKind::Labels,
+        SectionKind::Lexicon,
+        SectionKind::Postings,
+        SectionKind::InEdgeIndex,
+        SectionKind::InEdges,
+        SectionKind::AttrIndex,
+        SectionKind::Attrs,
+        SectionKind::Blobs,
+        SectionKind::Ranks,
+        SectionKind::LexOrder,
+        SectionKind::Trigrams,
+        SectionKind::TriPostings,
+    ] {
+        let section = if kind == SectionKind::Postings {
+            postings.clone()
+        } else {
+            parsed.section(&bytes, kind).to_vec()
+        };
+        w.add_section(kind, section);
+    }
+    let hostile = Store::open_image(bytes::Bytes::from(w.finish()), &[]).unwrap();
+    assert!(hostile.snapshot().query("zebra", &QueryOpts::default()).is_empty());
+}
+
+/// `Durability::Batch` synced the log only every n commits and had no way
+/// to make the last few durable on demand.
+#[test]
+fn flush_is_available_whatever_the_durability() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config { durability: Durability::Batch(64), ..Config::default() };
+    let store = Store::create(dir.path(), cfg).unwrap();
+    put(&store, "https://x.dev/a");
+    store.flush().unwrap();
+    assert_eq!(Store::open(dir.path()).unwrap().len(), 1);
+    assert!(matches!(Store::open_read_only(dir.path()).unwrap().flush(), Err(Error::ReadOnly)));
+}

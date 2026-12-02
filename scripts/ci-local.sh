@@ -18,11 +18,11 @@ have() { cargo "$1" --version >/dev/null 2>&1; }
 step fmt; cargo fmt --check
 step clippy; cargo clippy -q --all-features --all-targets
 step "feature matrix"
-for f in "" bridge llm bridge,llm; do
+for f in "" mmap store; do
   if [ -z "$f" ]; then cargo check -q --no-default-features --all-targets; else cargo check -q --no-default-features --features "$f" --all-targets; fi
 done
 step docs; RUSTDOCFLAGS="-D warnings" cargo doc -q --all-features --no-deps
-step "tests"; PROPTEST_CASES="${PROPTEST_CASES:-256}" cargo test -q --all-features
+step "tests"; cargo test -q --all-features
 step "benches (test mode)"; cargo bench -q --all-features -- --test >/dev/null
 
 step "python wheel + pytest"

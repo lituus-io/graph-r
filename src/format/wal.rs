@@ -250,6 +250,17 @@ impl RecordBuf {
             .filter_map(|(_, op)| OpView::trusted(op))
     }
 
+    /// The op staged at byte `at` of this buffer (an offset this buffer
+    /// handed out: see [`RecordBuf::next_offset`]).
+    pub(crate) fn op_at(&self, at: usize) -> Option<OpView<'_>> {
+        OpWalk { bytes: &self.buf, pos: at }.next().and_then(|(_, op)| OpView::trusted(op))
+    }
+
+    /// Where the next staged op will lie.
+    pub(crate) fn next_offset(&self) -> usize {
+        self.buf.len().max(RECORD_HEADER_LEN)
+    }
+
     /// Start an op: the record header on first use, then the op header with
     /// its length to be patched by [`RecordBuf::finish`].
     fn begin(&mut self, kind: u8, oflags: u8, key: UrlKey, body: usize) -> usize {
@@ -687,13 +698,58 @@ pub(crate) fn scan(bytes: &[u8], mut pos: usize, after: Option<u64>) -> Scan {
                 pos += r.len();
                 out.end = pos;
             }
-            Ok(Next::Torn) => return out,
+            Ok(Next::Torn) => {
+                // A tear is only ever the end of the log. A whole record
+                // after it means the bytes here were damaged after they
+                // were committed: cutting them would drop that record too.
+                if let Some(at) = record_after(bytes, pos, out.last_seq) {
+                    out.corrupt = Some(Error::corrupt(format!(
+                        "wal damaged at byte {pos}: a committed record follows at byte {at}"
+                    )));
+                }
+                return out;
+            }
             Err(e) => {
                 out.corrupt = Some(e);
                 return out;
             }
         }
     }
+}
+
+/// The offset of the first whole record after a tear at `pos` — one that
+/// validates and whose sequence numbers come after `last` — or `None` when
+/// the tear really is the end of the log (the crash model: at most one
+/// partly written record, and nothing after it). Only a tail that is torn
+/// pays for this, and only its bytes are looked at: a candidate must carry
+/// the record tag before its checksum is ever computed.
+fn record_after(bytes: &[u8], pos: usize, last: Option<u64>) -> Option<usize> {
+    let rest = bytes.get(pos..)?;
+    let tag = TAG.to_le_bytes();
+    let mut from = 1;
+    let mut budget = rest.len().saturating_mul(8);
+    while rest.len().saturating_sub(from) >= MIN_RECORD {
+        let window = &rest[from + 4..rest.len() - (MIN_RECORD - 7)];
+        let hit = window.windows(3).position(|w| w == [tag[0], tag[1], COMMIT])?;
+        let at = pos + from + hit;
+        // Checksumming a candidate costs its declared length; the total is
+        // bounded so that bytes shaped like many record headers cannot make
+        // an open quadratic. Past the bound the tail is taken as torn.
+        let len = get_u32(bytes, at) as usize;
+        if (MIN_RECORD..=MAX_RECORD).contains(&len) && len <= bytes.len() - at {
+            if len > budget {
+                return None;
+            }
+            budget -= len;
+            if let Ok(Next::Record(r)) = next_record(bytes, at) {
+                if last.is_none_or(|l| r.first_seq() > l) {
+                    return Some(at);
+                }
+            }
+        }
+        from += hit + 1;
+    }
+    None
 }
 
 /// A replayed log image: its header's generation and the length of its
