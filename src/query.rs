@@ -250,6 +250,12 @@ impl<'s> Snapshot<'s> {
                     rec.postings_off() as usize..(rec.postings_off() + rec.postings_len()) as usize;
                 if let Ok(ids) = base::decode_postings(&self.postings()[range]) {
                     for id in ids {
+                        // The buffers may be longer than this base (another
+                        // store's query on this thread sized them): an id
+                        // past the node table is refused here, not there.
+                        if id as usize >= n_base {
+                            continue;
+                        }
                         let Some(e) = tier_of.get_mut(id as usize) else { continue };
                         if *e == 0.0 {
                             touched.push(id);

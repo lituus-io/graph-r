@@ -140,7 +140,9 @@ move compaction off the commit path.
   replay each publish whole records, so no snapshot and no other process
   ever sees part of a transaction. A record whose checksum holds but whose
   contents break a rule is `Error::Corrupt` (with its offset) and is never
-  cut: cutting it would silently drop every later commit.
+  cut: cutting it would silently drop every later commit. Damage with a
+  whole record after it is `Error::Corrupt` too: only the end of the log is
+  ever a tear.
 - **Zero-copy log**: the log is read once at open and served in place — the
   bytes a commit wrote, or a catch-up read, are the overlay, never decoded
   into owned ops; strings come back as `&str` over validated bytes. A

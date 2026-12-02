@@ -87,6 +87,9 @@ pub(crate) struct WriteState {
     next_seq: u64,
     /// The pending transaction, encoded as it is staged.
     staged: RecordBuf,
+    /// Where each key's latest staged upsert lies in `staged`, so a touch
+    /// or a pin after it is one lookup, not a walk of the whole batch.
+    upserts: crate::overlay::KeyMap<usize>,
     pub(crate) ops_since_compact: usize,
     pub(crate) wal_bytes: u64,
     commits_since_sync: u32,
@@ -126,6 +129,7 @@ impl WriteState {
         Self {
             next_seq,
             staged: RecordBuf::new(),
+            upserts: crate::overlay::KeyMap::default(),
             ops_since_compact: replayed_ops,
             wal_bytes,
             commits_since_sync: 0,
@@ -163,6 +167,18 @@ impl WriteState {
         self.wal_bytes = u64::try_from(crate::format::wal::HEADER_LEN).unwrap_or(64);
         self.commits_since_sync = 0;
         self.wal = None; // reopen against the fresh log on next commit
+    }
+
+    /// The log was fsynced outside a commit.
+    pub(crate) fn synced(&mut self) {
+        self.commits_since_sync = 0;
+    }
+
+    /// Drop every staged op after `mark`.
+    fn truncate_staged(&mut self, mark: wal::Mark) {
+        self.staged.truncate(mark);
+        let end = self.staged.len();
+        self.upserts.retain(|_, at| *at < end);
     }
 
     pub(crate) fn staged_is_empty(&self) -> bool {
@@ -230,7 +246,10 @@ impl<'s> Writer<'s> {
             }
         }
         let flags = if doc.pinned { nflags::PINNED } else { 0 };
-        self.state.staged.push_upsert(doc, flags)
+        let at = self.state.staged.next_offset();
+        self.state.staged.push_upsert(doc, flags)?;
+        self.state.upserts.insert(doc.url_key.0, at);
+        Ok(())
     }
 
     /// Stage a whole-set segment replacement for `key`.
@@ -373,16 +392,13 @@ impl<'s> Writer<'s> {
         // the touch may move the buffer it lies in.
         let mut etag_buf = [0u8; MAX_LABEL];
         let mut staged: Option<(u64, Option<usize>)> = None;
-        for op in self.state.staged.op_views() {
-            if let OpView::Upsert(u) = op {
-                if u.key() == key {
-                    let etag = u.etag().map(|e| {
-                        etag_buf[..e.len()].copy_from_slice(e.as_bytes());
-                        e.len()
-                    });
-                    staged = Some((u.content_hash(), etag));
-                }
-            }
+        let at = self.state.upserts.get(&key.0).copied();
+        if let Some(OpView::Upsert(u)) = at.and_then(|at| self.state.staged.op_at(at)) {
+            let etag = u.etag().map(|e| {
+                etag_buf[..e.len()].copy_from_slice(e.as_bytes());
+                e.len()
+            });
+            staged = Some((u.content_hash(), etag));
         }
         let staged_etag = |len: Option<usize>| {
             len.map(|n| std::str::from_utf8(&etag_buf[..n]).unwrap_or_default())
@@ -419,12 +435,7 @@ impl<'s> Writer<'s> {
     /// neither committed nor upserted earlier in this same batch — a pin on a
     /// document that does not exist must not lie in wait for a future upsert.
     pub fn set_pinned(&mut self, key: UrlKey, pinned: bool) -> Result<bool> {
-        let exists = self
-            .state
-            .staged
-            .op_views()
-            .any(|op| matches!(op, OpView::Upsert(u) if u.key() == key))
-            || self.view().node(key).is_some();
+        let exists = self.state.upserts.contains_key(&key.0) || self.view().node(key).is_some();
         if !exists {
             return Ok(false);
         }
@@ -445,6 +456,7 @@ impl<'s> Writer<'s> {
     /// discarded with this, then staged again in parts.
     pub fn discard(&mut self) {
         self.state.staged = RecordBuf::new();
+        self.state.upserts.clear();
     }
 
     /// Make staged ops durable and visible: take the commit lock (waiting up
@@ -558,6 +570,7 @@ impl<'s> Writer<'s> {
         state.wal_bytes += len;
         state.next_seq += u64::from(count);
         state.ops_since_compact += count as usize;
+        state.upserts.clear();
         let record = std::mem::take(&mut state.staged).into_vec();
         crate::overlay::publish_records(&inner.log, record, 0, first_seq - 1);
         drop(guard);
@@ -674,14 +687,22 @@ where
     // Ops a dropped, uncommitted writer left staged on this handle are kept
     // (a writer's next commit includes them); an abort removes only its own.
     let mark = txn.w.state.staged.mark();
-    let out = f(txn);
+    // A panic in `f` must not leave its ops staged for the next commit.
+    let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(txn))) {
+        Ok(out) => out,
+        Err(panic) => {
+            txn.w.snap = None;
+            txn.w.state.truncate_staged(mark);
+            std::panic::resume_unwind(panic);
+        }
+    };
     txn.w.snap = None; // free the pinned slot before any auto-compaction
                        // Either way a failed transaction leaves nothing of its own staged: a
                        // caller retries by running it again.
     match out.and_then(|r| txn.w.append_held().map(|_| r)) {
         Ok(r) => Ok(r),
         Err(e) => {
-            txn.w.state.staged.truncate(mark);
+            txn.w.state.truncate_staged(mark);
             Err(e)
         }
     }

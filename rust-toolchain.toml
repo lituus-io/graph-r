@@ -1,8 +1,9 @@
 # Author: spicyzhug@gmail.com
 # Copyright: lituus-io, all rights reserved
 #
-# Nightly is required transitively: the `bridge` feature compiles link-r, whose
-# GAT+TAIT async traits need `impl_trait_in_assoc_type`.
+# Nightly is required by the Python binding (bindings/python), which compiles
+# link-r: its GAT+TAIT async traits need `impl_trait_in_assoc_type`. The crate
+# itself builds on stable from its declared `rust-version` (CI job "MSRV").
 #
 # The channel is pinned to an exact date, not bare "nightly". An undated pin
 # already broke this crate once -- a newer nightly promoted two clippy lints to

@@ -195,8 +195,8 @@ fn bench_read_under_write(c: &mut Criterion) {
         });
     });
 
-    // Contended: a writer thread commits continuously (fsync off so the
-    // contention is structural, not disk-bound).
+    // Contended: a writer thread commits continuously, with the store's
+    // default durability (an fsync per commit).
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {

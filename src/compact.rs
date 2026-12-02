@@ -371,6 +371,25 @@ pub(crate) fn compact_locked(store: &Store, state: &mut WriteState) -> Result<Co
     let rank_permille = rank::compute(n, &edge_rows);
     let ranks_bytes: Vec<u8> = rank_permille.iter().flat_map(|r| r.to_le_bytes()).collect();
 
+    // Every offset and count in a base is 32 bits wide. A graph past that
+    // is refused here, with the store's files untouched, rather than
+    // written with offsets that wrapped.
+    for (what, len) in [
+        ("nodes", n),
+        ("labels", labels.len()),
+        ("attribute values", blobs.len()),
+        ("postings", postings_bytes.len()),
+        ("segments", segs_bytes.len() / base::SEG_LEN),
+        ("edges", edges_bytes.len() / base::EDGE_LEN),
+        ("attributes", attr_bytes.len() / base::ATTR_LEN),
+    ] {
+        if u32::try_from(len).is_err() {
+            return Err(crate::Error::format(format!(
+                "compaction: {what} exceed the base format's 32-bit limit"
+            )));
+        }
+    }
+
     let wal_applied_seq = state.last_committed_seq();
     let mut w = BaseWriter::new(Header {
         flags: 0,
@@ -411,6 +430,11 @@ pub(crate) fn compact_locked(store: &Store, state: &mut WriteState) -> Result<Co
     let bytes = w.finish();
     drop(snap); // release the read pin before touching the ring
 
+    // Nothing replaces the store's files until the new base has been read
+    // back whole: a base this build would refuse must never be renamed into
+    // place, least of all ahead of a log reset.
+    let dir = base::BaseDir::parse(&bytes)?;
+
     // ---- 4. swap files (base first — see module docs), then the WAL ---------
     atomic_write(&base_path(&store.dir), &bytes)?;
     state.disk_generation = new_generation;
@@ -424,8 +448,8 @@ pub(crate) fn compact_locked(store: &Store, state: &mut WriteState) -> Result<Co
     // ---- 5. install into a free ring slot -----------------------------------
     // Every other slot pinned by a long-lived snapshot is `Busy`: the new base
     // is durable on disk and the next catch-up installs it.
+    // `dir` holds offsets, and the file is the bytes it was parsed from.
     let map = crate::mmap::MappedFile::open(&base_path(&store.dir))?;
-    let dir = base::BaseDir::parse(map.bytes())?;
     if store.install(crate::store::GenInner::from_parts(map, dir), new_generation).is_some() {
         return Err(crate::Error::busy("all generation slots pinned by snapshots"));
     }

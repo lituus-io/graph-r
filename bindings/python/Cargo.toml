@@ -3,9 +3,9 @@
 
 [package]
 name = "graph-r-python"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "AGPL-3.0-or-later"
 description = "Python bindings for graph-r (PyO3)."
 publish = false
@@ -18,8 +18,9 @@ crate-type = ["cdylib"]
 # abi3-py312: one wheel per platform serves every Python from 3.12 up.
 pyo3 = { version = "0.29", features = ["extension-module", "abi3-py312"] }
 # The crawl inside `Store.sync` is async; the binding owns a private runtime
-# and blocks on it, detached from the interpreter.
-tokio = { version = "1.40", features = ["rt", "rt-multi-thread", "net", "time"] }
+# and blocks on it, detached from the interpreter. A current-thread runtime
+# only, so the multi-thread scheduler is not compiled in.
+tokio = { version = "1.40", features = ["rt", "net", "time"] }
 # Aliased to `graphr` because this crate's own lib is named `graph_r` (the
 # Python module).
 graphr = { path = "../..", package = "uu-graph-r" }
@@ -29,8 +30,18 @@ linkr = { path = "../../../link-r", package = "uu-link-r", default-features = fa
 # Detach from the parent crate's build so the main `cargo test` never needs Python.
 [workspace]
 
+# The shipped extension: as small as it gets without slowing the hot paths.
+# opt-level stays 3 (under fat LTO the whole program is re-optimized at the
+# root's level, so per-package "s"/"z" overrides cannot shrink dependencies
+# alone, and a global "z" makes queries ~3x slower). Fat LTO and abort
+# instead of unwind cut the extension from 4.95 MB to 3.74 MB on macOS arm64
+# with queries and walks unchanged.
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
+# A panic aborts the interpreter instead of raising PanicException: no
+# unwinding tables or landing pads. graph-r's own decoders never panic on
+# input (the fuzz targets pin that); what is left is a dependency's bug.
+panic = "abort"

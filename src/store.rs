@@ -543,7 +543,7 @@ impl Store {
     /// next.
     fn repair_now(&self) -> Result<()> {
         let Some(held) = lock_now(&self.dir)? else { return Ok(()) };
-        let mut state = self.write_state()?;
+        let mut state = self.write_state();
         let r = self.sync(&mut state, true).map(|_| ());
         drop(held);
         r
@@ -689,8 +689,18 @@ impl Store {
         }
     }
 
-    fn write_state(&self) -> Result<MutexGuard<'_, WriteState>> {
-        self.write.lock().map_err(|_| Error::corrupt("writer mutex poisoned"))
+    /// This handle's write state. A panic while it was held (a caller's
+    /// transaction closure, say) poisons the mutex but damages nothing on
+    /// disk: the handle forgets what it knew of the files, so its next
+    /// commit re-reads them whole, and carries on.
+    fn write_state(&self) -> MutexGuard<'_, WriteState> {
+        self.write.lock().unwrap_or_else(|poisoned| {
+            let mut state = poisoned.into_inner();
+            state.seen.stamp = None;
+            state.drop_wal_handle();
+            self.write.clear_poison();
+            state
+        })
     }
 
     /// This handle's writer. `Error::ReadOnly` on read-only stores.
@@ -702,7 +712,7 @@ impl Store {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
-        Ok(Writer::new(self, self.write_state()?))
+        Ok(Writer::new(self, self.write_state()))
     }
 
     /// Run `f` as one serializable transaction and commit what it stages.
@@ -753,7 +763,7 @@ impl Store {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
-        let mut state = self.write_state()?;
+        let mut state = self.write_state();
         let held = lock_dir(&self.dir, wait)?;
         self.sync(&mut state, true)?;
         Ok(CommitLock { _held: held, dir: self.dir.clone() })
@@ -778,11 +788,29 @@ impl Store {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
-        let mut state = self.write_state()?;
+        let mut state = self.write_state();
         let held = self.acquire(&mut state, self.cfg.lock_wait)?;
         let r = self.sync(&mut state, true).and_then(|_| compact::compact_locked(self, &mut state));
         state.release(held);
         r
+    }
+
+    /// Make every commit this handle has appended durable now: one fsync of
+    /// the log. For [`Durability::Batch`] and [`Durability::Never`], whose
+    /// last commits are otherwise synced only by a later commit (or never);
+    /// a no-op under [`Durability::Always`] beyond the fsync itself.
+    pub fn flush(&self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let mut state = self.write_state();
+        match fs::OpenOptions::new().write(true).open(&self.wal_file) {
+            Ok(f) => f.sync_all()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        state.synced();
+        Ok(())
     }
 
     /// Pick up commits and compactions made through other handles (other

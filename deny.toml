@@ -41,7 +41,7 @@ allow = [
     "MPL-2.0",
     "CC0-1.0",
     # Added after the first CI run rejected real dependencies. All three are
-    # permissive and compatible with shipping a proprietary binary:
+    # permissive and compatible with AGPL-3.0-or-later:
     #   NCSA                 University of Illinois/NCSA -- BSD+MIT hybrid,
     #                        reached via "(MIT OR Apache-2.0) AND NCSA".
     #   CDLA-Permissive-2.0  Community Data License Agreement, permissive
@@ -53,8 +53,8 @@ allow = [
     "BSL-1.0",
 ]
 
-# This crate is proprietary and publish = false; cargo-deny must not flag the
-# workspace's own members for lacking an SPDX-allowed license.
+# Unpublished workspace members (the fuzz crate, say) carry no SPDX license
+# and are not checked; the published crate is AGPL-3.0-or-later, allowed above.
 [licenses.private]
 ignore = true
 
@@ -62,8 +62,8 @@ ignore = true
 multiple-versions = "warn"
 wildcards = "deny"
 # A path dependency carries no version requirement, which cargo-deny counts as a
-# wildcard. That is the normal shape for crates developed together (graph-r's
-# optional link-r edge, and the fuzz crate's edge back to its parent), so path
+# wildcard. That is the normal shape for crates developed together (the
+# binding's link-r edge, and the fuzz crate's edge back to its parent), so path
 # deps are exempted while a genuine `version = "*"` from crates.io still fails.
 allow-wildcard-paths = true
 

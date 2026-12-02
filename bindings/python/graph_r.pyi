@@ -42,6 +42,11 @@ class LockedError(GraphRError):
     ``transaction(wait=...)``'s own). Nothing was written: retry later. A
     subclass of ``GraphRError``, so existing handlers keep catching it."""
 
+class BusyError(GraphRError):
+    """The store could not do it right now — a compaction caught mid-way by
+    a reader, every generation slot pinned — and nothing was changed: retry.
+    A subclass of ``GraphRError``, so existing handlers keep catching it."""
+
 class Anchor:
     """A sub-document anchor on a hit: fetch the URL and resolve the heading
     (or slice the byte range, when known) instead of re-reading the page."""
@@ -159,13 +164,13 @@ class Store:
           Enterprise deployment. Crawl-only options raise ``ValueError``.
         - **Any other http(s) URL** — the recursive crawler. ``depth`` = link
           hops (default 2); stored ``ETag``s make unchanged pages answer 304
-          with no body. ``scope`` is ``'path'`` (default), ``'host'``, or
-          ``'subdomains'``.
+          with no body. ``scope`` is ``'path'`` (default), ``'host'`` (also
+          spelled ``'same_host'``), or ``'subdomains'``.
 
         Either way the outcome flows into the graph (new/changed documents
         upserted with segments and edges, unchanged documents' freshness
-        intervals grown, gone documents tombstoned), the store compacts, and
-        the ephemeral index is discarded.
+        intervals grown, gone documents tombstoned), the store compacts when
+        anything structural changed, and the ephemeral index is discarded.
         """
     def query(self, text: str, k: int = 20, depth: int = 3, budget_tokens: int = 2000) -> List[Hit]:
         """Ranked URL + anchor references for a plain-language query, rendered
@@ -190,7 +195,9 @@ class Store:
     ) -> None:
         """Record a document from any producer — the writer seam for corpora
         that do not arrive through ``sync``. ``segments`` is a list of
-        ``(label, depth, importance)``; ``links`` a list of target URLs."""
+        ``(label, depth, importance)``; ``links`` a list of target URLs, of
+        which the first 4096 distinct ones are kept (document order is
+        salience order)."""
     def touch(
         self,
         url: str,
@@ -272,11 +279,11 @@ class Store:
         """Every live (committed, non-tombstoned) document url starting with
         ``prefix``, sorted. Exhaustive, not ranked; one pass over the
         documents plus a sort of the matches."""
-    def transaction(self, wait: Union[bool, float] = True) -> "Transaction":
+    def transaction(self, wait: Union[bool, float, None] = None) -> "Transaction":
         """``with store.transaction() as tx:`` — a serializable block.
 
         The commit lock is taken at entry, waiting for another writer up to
-        ``wait``: ``True`` (the store's ``lock_wait``), ``False`` (not at all)
+        ``wait``: ``None`` or ``True`` (the store's ``lock_wait``), ``False`` (not at all)
         or a number of seconds; past it, ``LockedError``. So ``tx``'s reads see
         every writer's commits and no other writer can commit until the block
         ends. ``tx`` has the store's read and write methods; the writes are

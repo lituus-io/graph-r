@@ -4,6 +4,86 @@ All notable changes to graph-r are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## 0.6.2
+
+Fixes from a review of 0.6.1, the binding built on link-r 0.4.6, and a
+smaller wheel. No format change: 0.6.0 and 0.6.1 stores open as they are.
+One addition, `Store::flush`.
+
+### Fixed
+
+- **Damage in the middle of the log is reported, never cut.** A record that
+  failed its checksum was taken for a torn tail wherever it lay, so one
+  flipped bit made the next writable open cut the log there and return
+  `Ok`, dropping every later commit (a read-only open served the prefix
+  just as quietly). A tear is only the end of the log: when a whole record
+  follows the damage, every opener now returns `Error::Corrupt` naming both
+  offsets, and the files are left untouched. A torn last record is handled
+  as before. Bytes shaped like record headers cannot make this check
+  quadratic: its work is bounded, and past the bound the tail is taken as
+  torn.
+- **A panic in a `transact` closure no longer disables the handle.** It
+  poisoned the writer mutex, and every later `writer`, `transact` or
+  `compact` on that handle failed with `Corrupt("writer mutex poisoned")`
+  though nothing on disk was damaged. The handle now re-reads the files at
+  its next commit and carries on, and the panicked transaction leaves none
+  of its ops staged.
+- **Compaction reads the new base back before it replaces anything.** The
+  base was renamed into place and the log reset before the base was first
+  parsed, and nothing checked that labels, attribute values or postings fit
+  the format's 32-bit offsets (about 4 GiB each; attribute values can get
+  there). An oversized graph is now refused with `Error::Format` and the
+  store's files untouched.
+- **A posting past the node table is ignored.** A base whose checksums hold
+  but whose postings name a node that does not exist (a crafted image)
+  could index out of bounds in `query` once a larger store had been queried
+  on the same thread: a panic, which in the wheel ends the interpreter.
+- `Writer::touch` and `Writer::set_pinned` find a key's staged upsert by
+  lookup instead of walking the batch: a touch or a pin per document in one
+  large transaction was quadratic.
+
+### Added
+
+- `Store::flush`: one fsync of the log, for `Durability::Batch` and
+  `Durability::Never`, whose last commits were otherwise synced only by a
+  later commit.
+
+### Python
+
+- Built on uu-link-r 0.4.6 (from 0.4.3) and uu-objstore-r 0.4.2. link-r
+  0.4.6 changes what a refresh keeps: `404` and `410` evict, `401` and `403`
+  are counted as failed and the page is kept. See its changelog.
+- A `Transaction` entered and then dropped without `__exit__` left the
+  store's write gate shut: every later write on that handle failed until
+  the store was reopened. Dropping it now releases the gate.
+- `BusyError` (a `GraphRError`): the store could not do it right now and
+  changed nothing, so retry. These were plain `GraphRError`s told apart
+  only by their message.
+- `Store.open_read_only` detaches from the interpreter while it maps and
+  validates, like the other openers.
+- A `transaction()` that times out behind a long `sync` or a compaction on
+  the same handle says so, instead of reporting a transaction still open.
+- Stubs: `transaction(wait=None)`, the `'same_host'` scope, `BusyError`;
+  `add(links=...)` documents that the first 4096 distinct links are kept;
+  `sync` compacts when something structural changed, not always.
+
+### Build and CI
+
+- The crate's `rust-version` (1.89) is built in CI; the binding declares
+  the same instead of 1.85.
+- A release publishes to crates.io only after the wheels and the sdist
+  build and the test suite passes on the tagged commit.
+- `scripts/ci-local.sh` checks the features that exist (`mmap`, `store`).
+
+- **A smaller wheel, as fast.** The binding's release profile now uses fat
+  LTO and `panic = "abort"`, and its tokio runtime no longer compiles the
+  multi-thread scheduler it never used. On macOS arm64 the extension goes
+  from 4 949 712 to 3 737 520 bytes (−24%) and the wheel from 2 449 802 to
+  1 983 023 (−19%); queries and walks time the same. A panic inside the
+  extension now ends the interpreter instead of raising `PanicException`.
+- CI reports the extension's size on Linux, macOS and Windows, and the
+  release reports each wheel's, in the job summary.
+
 ## 0.6.1
 
 - Security: the Python binding's lockfile is refreshed to patched releases,
