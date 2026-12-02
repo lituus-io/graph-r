@@ -50,7 +50,7 @@ One addition, `Store::flush`.
 
 ### Python
 
-- Built on uu-link-r 0.4.6 (from 0.4.3) and uu-objstore-r 0.4.2. link-r
+- Built on uu-link-r 0.4.6 (from 0.4.3) and uu-objstore-r 0.4.3. link-r
   0.4.6 changes what a refresh keeps: `404` and `410` evict, `401` and `403`
   are counted as failed and the page is kept. See its changelog.
 - A `Transaction` entered and then dropped without `__exit__` left the
